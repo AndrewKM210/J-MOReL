@@ -1,11 +1,15 @@
 import argparse
+import io
 import os
 import pickle
+import random
+import shutil
 import sys
 import time as timer
 from importlib import import_module
 from os import environ
 import numpy as np
+import torch
 from omegaconf import OmegaConf
 from tabulate import tabulate
 from algorithms.bc import BC
@@ -28,12 +32,29 @@ environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
 environ["MKL_THREADING_LAYER"] = "GNU"
 
 
+class _CPUUnpickler(pickle.Unpickler):
+    def find_class(self, module, name):
+        if module == "torch.storage" and name == "_load_from_bytes":
+            return lambda b: torch.load(io.BytesIO(b), map_location="cpu", weights_only=False)
+        return super().find_class(module, name)
+
+
 def load_ensemble(ensemble_path, device):
-    ensemble = pickle.load(open(ensemble_path, "rb"))
-    assert type(ensemble) is tuple, "Model must include metadata"
-    (ensemble, metadata) = ensemble
+    with open(ensemble_path, "rb") as f:
+        loaded = _CPUUnpickler(f).load()
+    if type(loaded) is tuple and len(loaded) == 2:
+        ensemble, metadata = loaded
+    elif isinstance(loaded, list):
+        ensemble, metadata = loaded, {}
+    else:
+        raise ValueError(f"Unsupported ensemble format in {ensemble_path}: {type(loaded)}")
     for m in ensemble:
         m.to(device)
+        m.device = device
+        for attr in ("s_shift", "s_scale", "a_shift", "a_scale", "out_shift", "out_scale", "mask"):
+            val = getattr(m.nn, attr, None)
+            if isinstance(val, torch.Tensor):
+                setattr(m.nn, attr, val.to(device))
     if "obs_mask" in metadata.keys():  # for deprecated ensembles
         metadata.pop("obs_mask")
     for model in ensemble:
@@ -44,10 +65,12 @@ def load_ensemble(ensemble_path, device):
 
 
 def load_dataset(data_path):
-    dataset = pickle.load(open(data_path, "rb"))
+    with open(data_path, "rb") as f:
+        dataset = pickle.load(f)
     assert type(dataset) is tuple, "Dataset must include metadata"
     (paths, dataset_metadata) = dataset
-    return paths, dataset_metadata["env_name"]
+    dataset_name = dataset_metadata.get("env_name") or dataset_metadata.get("dataset", "unknown")
+    return paths, dataset_name
 
 
 def load_reward_module(reward_file):
@@ -68,12 +91,101 @@ def load_reward_module(reward_file):
     return reward_fn, termination_fn, morel_mask
 
 
+def _atomic_copy(src, dst):
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = dst + ".tmp"
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+
+
+def sync_to_backup(output_dir, backup_dir):
+    """Mirror checkpoint, config, log CSV, and final policy to backup_dir (e.g. Google Drive)."""
+    if not backup_dir:
+        return
+    os.makedirs(backup_dir, exist_ok=True)
+    for rel in ("checkpoint.pt", "config.yaml", "logs/log.csv", "final_policy.pickle"):
+        src = os.path.join(output_dir, rel)
+        if os.path.exists(src):
+            _atomic_copy(src, os.path.join(backup_dir, rel))
+
+
+def find_checkpoint(output_dir, backup_dir=None):
+    for root in (output_dir, backup_dir):
+        if root:
+            cand = os.path.join(root, "checkpoint.pt")
+            if os.path.exists(cand):
+                return cand
+    return None
+
+
+def save_checkpoint(
+    output_dir,
+    outer_iter,
+    agent,
+    morel,
+    logger,
+    last_100_eval_scores,
+    done=False,
+    backup_dir=None,
+):
+    ckpt_path = os.path.join(output_dir, "checkpoint.pt")
+    tmp_path = ckpt_path + ".tmp"
+    cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    payload = {
+        "outer_iter": int(outer_iter),
+        "done": bool(done),
+        "policy_params": agent.policy.get_param_values().detach().cpu(),
+        "baseline_state_dict": {k: v.detach().cpu() for k, v in agent.baseline.model.state_dict().items()},
+        "baseline_optimizer_state_dict": agent.baseline.optimizer.state_dict(),
+        "obs_scale": morel.obs_scale,
+        "disc_scale": morel.disc_scale,
+        "threshold": morel.threshold,
+        "agent_running_score": agent.running_score,
+        "agent_seed": agent.seed,
+        "logger_log": logger._log,
+        "logger_step": logger._step,
+        "last_100_eval_scores": list(last_100_eval_scores),
+        "py_rng_state": random.getstate(),
+        "np_rng_state": np.random.get_state(),
+        "torch_rng_state": torch.get_rng_state(),
+        "cuda_rng_state": cuda_rng,
+    }
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, ckpt_path)
+    sync_to_backup(output_dir, backup_dir)
+
+
+def load_checkpoint(ckpt_path, agent, morel, logger, device):
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    morel.set_scalers(ckpt["obs_scale"], ckpt["disc_scale"])
+    morel.threshold = ckpt["threshold"]
+    agent.policy.to(device)
+    agent.policy.set_param_values(ckpt["policy_params"].to(device))
+    agent.baseline.model.load_state_dict(ckpt["baseline_state_dict"])
+    agent.baseline.model.to(device)
+    agent.baseline.optimizer.load_state_dict(ckpt["baseline_optimizer_state_dict"])
+    for state in agent.baseline.optimizer.state.values():
+        for k, v in state.items():
+            if isinstance(v, torch.Tensor):
+                state[k] = v.to(device)
+    agent.running_score = ckpt["agent_running_score"]
+    agent.seed = ckpt["agent_seed"]
+    logger._log = ckpt["logger_log"]
+    logger._step = ckpt["logger_step"]
+    random.setstate(ckpt["py_rng_state"])
+    np.random.set_state(ckpt["np_rng_state"])
+    torch.set_rng_state(ckpt["torch_rng_state"])
+    if ckpt.get("cuda_rng_state") is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(ckpt["cuda_rng_state"])
+    return ckpt["outer_iter"] + 1, list(ckpt["last_100_eval_scores"]), bool(ckpt.get("done", False))
+
+
 def train_morel(ensemble, paths, config):
     run_start = timer.time()
     logger = Log()
     utils.seed_torch(config.seed)
 
-    init_states = [p["observations"][0] for p in paths]
+    init_states_buffer = [p["observations"][0] for p in paths]
     s = np.concatenate([p["observations"][:-1] for p in paths])
     a = np.concatenate([p["actions"][:-1] for p in paths])
     sp = np.concatenate([p["observations"][1:] for p in paths])
@@ -125,72 +237,99 @@ def train_morel(ensemble, paths, config):
     # Define MOReL
     morel = MOReL(agent, ensemble, config.penalty, logger, config.device)
     s, a, sp = morel.select_elite(s, a, sp, num_elite=4)
+    ensemble = morel.ensemble
 
-    # Compute disagreement scaling
-    disc_scale = None
-    if config.disc_scale == SCALING_JACOBIAN:
-        print("\nComputing disagreement scaling mask")
-        print("Using the variance of jacobian")
-        disc_scale = jacobian_scale(ensemble, s, a)  # Scale disagreement with jacobian variance
-    elif config.disc_scale == SCALING_K:
-        print("\nComputing disagreement scaling mask")
-        print("Using k: std(d_x)/std(d_v)")
-        disc_scale = k_scale(ensemble, s, a, e)  # Scale disagreement with k
-    elif config.disc_scale == MOREL:
-        print("\nUsing MOReL disagreement scaling mask")
-        disc_scale = morel_mask
+    checkpoint_every = int(config.get("checkpoint_every", 50))
+    backup_dir = config.get("backup_dir", None)
+    resume = bool(config.get("resume", False))
+    ckpt_path = find_checkpoint(config.output, backup_dir) if resume else None
+
+    if ckpt_path is not None:
+        print(f"\nResuming from checkpoint: {ckpt_path}")
+        start_iter, last_100_eval_scores, is_done = load_checkpoint(
+            ckpt_path, agent, morel, logger, config.device
+        )
+        config["threshold"] = float(morel.threshold) if morel.threshold is not None else morel.threshold
+        if is_done or start_iter >= config.num_iter:
+            print(f"Run already completed ({start_iter}/{config.num_iter} iters). Skipping.")
+            sync_to_backup(config.output, backup_dir)
+            return
+        print(f"Restored state; continuing from iteration {start_iter}/{config.num_iter}")
+        OmegaConf.save(config, config.output + "/config.yaml")
     else:
-        print("\nNot using a disagreement scaling mask")
-        disc_scale = np.ones_like(s[0])
-    print("Disagreement mask:\n", disc_scale)
+        # Compute disagreement scaling
+        disc_scale = None
+        if config.disc_scale == SCALING_JACOBIAN:
+            print("\nComputing disagreement scaling mask")
+            print("Using the variance of jacobian")
+            disc_scale = jacobian_scale(ensemble, s, a)  # Scale disagreement with jacobian variance
+        elif config.disc_scale == SCALING_K:
+            print("\nComputing disagreement scaling mask")
+            print("Using k: std(d_x)/std(d_v)")
+            disc_scale = k_scale(ensemble, s, a, e)  # Scale disagreement with k
+        elif config.disc_scale == MOREL:
+            print("\nUsing MOReL disagreement scaling mask")
+            disc_scale = morel_mask
+        else:
+            print("\nNot using a disagreement scaling mask")
+            disc_scale = np.ones_like(s[0])
+        print("Disagreement mask:\n", disc_scale)
 
-    # Set observation scaling
-    if config.obs_scale == ZNORM:
-        print("\nUsing z-normalization observation mask")
-        obs_scale = (np.mean(s, axis=0), np.mean(np.abs(s - np.mean(s, axis=0)), axis=0))
-    elif config.obs_scale == MOREL:
-        print("\nUsing MOReL observation mask")
-        obs_scale = morel_mask
-    else:
-        print("\nNot using a observation scaling mask")
-        obs_scale = (np.ones_like(s[0]), np.ones_like(s[0]))
-    print("Observation mask:\n", obs_scale)
-    morel.set_scalers(obs_scale, disc_scale)
+        # Set observation scaling
+        if config.obs_scale == ZNORM:
+            print("\nUsing z-normalization observation mask")
+            obs_scale = (np.mean(s, axis=0), np.mean(np.abs(s - np.mean(s, axis=0)), axis=0))
+        elif config.obs_scale == MOREL:
+            print("\nUsing MOReL observation mask")
+            obs_scale = morel_mask
+        else:
+            print("\nNot using a observation scaling mask")
+            obs_scale = None
+        print("Observation mask:\n", obs_scale)
+        morel.set_scalers(obs_scale, disc_scale)
 
-    # Compute disagreement threshold
-    disc_log = Log()
-    morel.set_threshold(s, a, sp, config.pessimism_coef, config.percentile, disc_log)
-    config["threshold"] = float(morel.threshold) if morel.threshold is not None else morel.threshold
+        # Compute disagreement threshold
+        disc_log = Log()
+        morel.set_threshold(s, a, sp, config.pessimism_coef, config.percentile, disc_log)
+        config["threshold"] = float(morel.threshold) if morel.threshold is not None else morel.threshold
 
-    # Ouput statistics
-    print("\nDisagreement statistics")
-    disc_log.print_current_log(sort=False)
+        # Output statistics
+        print("\nDisagreement statistics")
+        disc_log.print_current_log(sort=False)
 
-    # Print and save config
-    print("\nExperiment configuration")
-    print(tabulate(config.items()))
-    OmegaConf.save(config, config.output + "/config.yaml")
+        # Print and save config
+        print("\nExperiment configuration")
+        print(tabulate(config.items()))
+        OmegaConf.save(config, config.output + "/config.yaml")
 
-    # Behavior cloning
-    print("\nBehaviour cloning initialization")
-    policy.to(config.device)
-    bc_agent = BC(paths, policy, epochs=5, batch_size=256, loss_type="MSE", obs_scale=obs_scale)
-    bc_agent.train()
+        # Behavior cloning
+        print("\nBehaviour cloning initialization")
+        policy.to(config.device)
+        bc_agent = BC(paths, policy, epochs=5, batch_size=256, loss_type="MSE", obs_scale=obs_scale)
+        bc_agent.train()
+
+        start_iter = 0
+        last_100_eval_scores = []
+        if checkpoint_every > 0:
+            save_checkpoint(
+                config.output, -1, agent, morel, logger, last_100_eval_scores, done=False, backup_dir=backup_dir
+            )
 
     # Policy optimization loop
-    last_100_eval_scores = []
     avg_eval_score = 0
 
-    for outer_iter in range(config.num_iter):
+    for outer_iter in range(start_iter, config.num_iter):
         print(f"\nPolicy optimization step {outer_iter}")
         agent.to(config.device)
 
-        # Sample initial states
-        buffer_rand_idx = np.random.choice(len(init_states), size=config.update_paths, replace=True).tolist()
-        init_states = [init_states[idx] for idx in buffer_rand_idx]
+        # Sample initial states from full pool (do not overwrite init_states_buffer)
+        buffer_rand_idx = np.random.choice(len(init_states_buffer), size=config.update_paths, replace=True).tolist()
+        init_states = [init_states_buffer[idx] for idx in buffer_rand_idx]
 
         # Update policy
-        train_stats = morel.train_step(len(init_states), init_states, gamma=0.999, gae_lambda=0.97)
+        train_stats = morel.train_step(
+            len(init_states), init_states, gamma=0.999, gae_lambda=0.97, horizon=config.horizon
+        )
         logger.log("train_score", train_stats[0])
 
         # Evaluate performance
@@ -211,10 +350,38 @@ def train_morel(ensemble, paths, config):
         logger.print_current_log()
         logger.save(config.output + "/logs/log.csv")
 
+        if checkpoint_every > 0 and (outer_iter + 1) % checkpoint_every == 0:
+            print(f"Saving checkpoint at iteration {outer_iter}...")
+            save_checkpoint(
+                config.output,
+                outer_iter,
+                agent,
+                morel,
+                logger,
+                last_100_eval_scores,
+                done=False,
+                backup_dir=backup_dir,
+            )
+
     # Save policy
     policy_path = config.output + "/final_policy.pickle"
     print("\nSaving policy to", policy_path)
-    pickle.dump(agent.policy, open(policy_path, "wb"))
+    with open(policy_path, "wb") as f:
+        pickle.dump(agent.policy, f)
+
+    morel.close()
+
+    if checkpoint_every > 0 or backup_dir:
+        save_checkpoint(
+            config.output,
+            config.num_iter - 1,
+            agent,
+            morel,
+            logger,
+            last_100_eval_scores,
+            done=True,
+            backup_dir=backup_dir,
+        )
 
     run_end = timer.time()
     run_time = run_end - run_start
@@ -249,7 +416,15 @@ if __name__ == "__main__":
         "--params", type=str, nargs="+", default=None, help="replaces config file parameters, format: param=value"
     )
     parser.add_argument("--seed", type=int, default=123, help="seed for reproducibility")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--checkpoint_every", type=int, default=50, help="save checkpoint every N iterations (0 to disable)"
+    )
+    parser.add_argument(
+        "--backup_dir", type=str, default=None, help="optional persistent dir (e.g. Google Drive) to mirror outputs"
+    )
+    parser.add_argument(
+        "--resume", action="store_true", help="resume from checkpoint.pt in --output or --backup_dir if present"
+    )
 
     # Unpack args and config
     args = parser.parse_args()

@@ -103,9 +103,21 @@ class MLPBaseline:
 
     def predict(self, path):
         featmat = self._features([path]).astype("float32")
-        featmat_var = tensorize(featmat, device=self.device)
-        prediction = self.model(featmat_var).to("cpu").data.numpy().ravel()
+        with torch.no_grad():
+            featmat_var = tensorize(featmat, device=self.device)
+            prediction = self.model(featmat_var).to("cpu").data.numpy().ravel()
         return prediction
+
+    def predict_paths(self, paths):
+        if len(paths) == 0:
+            return []
+        featmat = self._features(paths).astype("float32")
+        with torch.no_grad():
+            featmat_var = tensorize(featmat, device=self.device)
+            preds = self.model(featmat_var).to("cpu").data.numpy().ravel()
+        lengths = [len(p["rewards"]) for p in paths]
+        splits = np.cumsum(lengths[:-1])
+        return np.split(preds, splits) if len(splits) > 0 else [preds]
 
 
 def fit_data(model, x, y, optimizer, loss_func, batch_size, epochs, device="cpu"):
@@ -121,15 +133,17 @@ def fit_data(model, x, y, optimizer, loss_func, batch_size, epochs, device="cpu"
     """
 
     num_samples = x.shape[0]
+    x = x.to(device)
+    y = y.to(device)
     epoch_losses = []
     for ep in range(epochs):
-        rand_idx = torch.LongTensor(np.random.permutation(num_samples))
+        rand_idx = torch.as_tensor(np.random.permutation(num_samples), dtype=torch.long, device=device)
         ep_loss = 0.0
         num_steps = max(int(num_samples / batch_size) - 1, 1)
         for mb in range(num_steps):
             data_idx = rand_idx[mb * batch_size : (mb + 1) * batch_size]
-            batch_x = x[data_idx].to(device)
-            batch_y = y[data_idx].to(device)
+            batch_x = x[data_idx]
+            batch_y = y[data_idx]
             optimizer.zero_grad()
             yhat = model(batch_x)
             loss = loss_func(yhat, batch_y)

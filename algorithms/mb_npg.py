@@ -34,12 +34,11 @@ class ModelBasedNPG(NPG):
         self.reward_fn, self.termination_fn = reward_fn, termination_fn
 
     def to(self, device):
-        # Convert all the networks (except policy network which is clamped to CPU)
-        # to the specified device
+        # Convert all the networks to the specified device
         for model in self.ensemble:
             model.to(device)
-            self.baseline.model.to(device)
-            self.policy.to(device)
+        self.baseline.model.to(device)
+        self.policy.to(device)
 
     def is_cuda(self):
         # Check if any of the networks are on GPU
@@ -146,55 +145,61 @@ def policy_rollout(
     elif type(init_state) is list:
         st = torch.from_numpy(np.array(init_state)).float()
     elif type(init_state) is torch.Tensor:
-        assert init_state.device == "cpu"
-        pass
+        st = init_state.float()
     else:
         print("Unsupported format for init state")
         quit()
 
     # perform batched rollouts
-    horizon = min(horizon, env.horizon)
+    horizon = int(min(horizon, env.horizon))
     obs = []
     next_obs = []
     act = []
-    st = st.to(policy.device)
+    device = policy.device
+    st = st.to(device)
 
     if obs_scale is not None:
         if type(obs_scale) is tuple:
-            obs_scale = (torch.Tensor(obs_scale[0]).to(policy.device), torch.Tensor(obs_scale[1]).to(policy.device))
+            obs_scale = (
+                torch.as_tensor(obs_scale[0], dtype=torch.float32, device=device),
+                torch.as_tensor(obs_scale[1], dtype=torch.float32, device=device),
+            )
         elif type(obs_scale) is np.ndarray:
-            obs_scale = torch.Tensor(obs_scale).to(policy.device)
+            obs_scale = torch.as_tensor(obs_scale, dtype=torch.float32, device=device)
 
-    for t in range(horizon):
-        at = policy.forward(scale_obs(st, obs_scale))
-        at = at + torch.randn(at.shape).to(policy.device) * torch.exp(policy.log_std)
+    # Precompute clamp bounds on device once (avoid per-step CPU->GPU tensor creation)
+    large_neg = torch.tensor(-large_value, dtype=torch.float32, device=device)
+    large_pos = torch.tensor(large_value, dtype=torch.float32, device=device)
+    a_min_t = large_neg if a_min is None else torch.as_tensor(a_min, dtype=torch.float32, device=device)
+    a_max_t = large_pos if a_max is None else torch.as_tensor(a_max, dtype=torch.float32, device=device)
+    s_min_t = large_neg if s_min is None else torch.as_tensor(s_min, dtype=torch.float32, device=device)
+    s_max_t = large_pos if s_max is None else torch.as_tensor(s_max, dtype=torch.float32, device=device)
 
-        # clamp states and actions to avoid blowup
-        at = enforce_tensor_bounds(at, None, None, large_value)
-        at_clipped = enforce_tensor_bounds(at, a_min, a_max, large_value)
-        stp1 = model.forward(st, at_clipped)
+    with torch.no_grad():
+        action_std = torch.exp(policy.log_std)
+        for _ in range(horizon):
+            at = policy.forward(scale_obs(st, obs_scale))
+            at = at + torch.randn_like(at) * action_std
 
-        if type(stp1) is tuple:
-            stp1 = (stp1[0], stp1[1])
-        else:
-            stp1 = stp1
+            # clamp states and actions to avoid blowup
+            at = torch.clamp(at, min=large_neg, max=large_pos)
+            at_clipped = torch.clamp(at, min=a_min_t, max=a_max_t)
+            stp1 = model.forward(st, at_clipped)
 
-        if type(stp1) is tuple:
-            mean, var = stp1
-            stp1 = mean
+            if type(stp1) is tuple:
+                stp1 = stp1[0]
 
-        stp1 = enforce_tensor_bounds(stp1, s_min, s_max, large_value)
-        obs.append(st.to("cpu").data.numpy())
-        act.append(at.to("cpu").data.numpy())
-        next_obs.append(stp1.to("cpu").data.numpy())
-        st = stp1.detach()
+            stp1 = torch.clamp(stp1, min=s_min_t, max=s_max_t)
+            obs.append(st)
+            act.append(at)
+            next_obs.append(stp1)
+            st = stp1
 
-    obs = np.array(obs)
-    obs = np.swapaxes(obs, 0, 1)  # (num_traj, horizon, state_dim)
-    next_obs = np.array(next_obs)
-    next_obs = np.swapaxes(next_obs, 0, 1)  # (num_traj, horizon, state_dim)
-    act = np.array(act)
-    act = np.swapaxes(act, 0, 1)  # (num_traj, horizon, action_dim)
+        # Single device->CPU transfer per rollout instead of 3*horizon syncs
+        obs = torch.stack(obs, dim=1).cpu().numpy()  # (num_traj, horizon, state_dim)
+        next_obs = torch.stack(next_obs, dim=1).cpu().numpy()  # (num_traj, horizon, state_dim)
+        act = torch.stack(act, dim=1).cpu().numpy()  # (num_traj, horizon, action_dim)
+
     paths = dict(observations=obs, actions=act, next_observations=next_obs)
 
     return paths

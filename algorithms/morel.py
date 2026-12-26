@@ -1,4 +1,5 @@
 import numpy as np
+import torch
 from scipy.stats import percentileofscore, scoreatpercentile
 from tqdm import tqdm
 from utils.scaling import scale_obs
@@ -24,20 +25,22 @@ class MOReL:
             print("\nNo pessimism used")
             return None
 
-        print("\nComputing disagreement betweeen members of ensemble")
+        print("\nComputing disagreement between members of ensemble")
         delta = np.zeros(s.shape[0])
         delta_full = np.zeros(s.shape)
         losses = []
-        with tqdm(total=6) as pbar:
-            for idx_1, model_1 in enumerate(self.agent.ensemble):
-                pred_1 = model_1.predict_batched(s, a)
-                losses.append(model_1.compute_loss_batched(s, a, sp))
-                for idx_2, model_2 in enumerate(self.agent.ensemble):
+        n_models = len(self.ensemble)
+        pairs = n_models * (n_models - 1) // 2
+        with tqdm(total=pairs) as pbar:
+            for idx_1, model_1 in enumerate(self.ensemble):
+                pred_1 = model_1.predict_batched(s, a, batch_size=2048)
+                losses.append(model_1.compute_loss_batched(s, a, sp, batch_size=2048))
+                for idx_2, model_2 in enumerate(self.ensemble):
                     if idx_2 > idx_1:
-                        pred_2 = model_2.predict_batched(s, a)
+                        pred_2 = model_2.predict_batched(s, a, batch_size=2048)
                         error = pred_1 - pred_2
                         if self.disc_scale is not None:
-                            error *= self.disc_scale
+                            error = error * self.disc_scale
                         disagreement = np.linalg.norm(error, axis=-1)
                         delta = np.maximum(delta, disagreement)
                         delta_full = np.maximum(delta_full, np.abs(error))
@@ -70,6 +73,8 @@ class MOReL:
             val_losses = []
             if self.agent.ensemble[0].holdout_idx is not None:
                 holdout_idx = self.agent.ensemble[0].holdout_idx
+                if hasattr(holdout_idx, "cpu"):
+                    holdout_idx = holdout_idx.cpu().numpy()
                 s_val = s[holdout_idx]
                 a_val = a[holdout_idx]
                 sp_val = sp[holdout_idx]
@@ -85,10 +90,11 @@ class MOReL:
             self.agent.ensemble = [self.agent.ensemble[i] for i in best_idx[:num_elite]]
         elif len(self.agent.ensemble) > num_elite:
             self.agent.ensemble = self.agent.ensemble[:num_elite]
+        self.ensemble = self.agent.ensemble
         return s, a, sp
 
     def penalize_trajectories(self, paths, paths_model):
-        if self.penalty is None or len(self.ensemble) <= 1:
+        if self.penalty is None or len(self.ensemble) <= 1 or len(paths) == 0:
             return paths
 
         # Optimization: (~5x faster)
@@ -97,18 +103,18 @@ class MOReL:
         paths_truncated = 0
         paths_model = np.array(paths_model)
         idxs = [0] + list(np.where(paths_model[:-1] != paths_model[1:])[0] + 1) + [len(paths)]
-        model_ids = list(set(paths_model))  # all paths of a certain model can be removed
+        model_ids = [int(paths_model[idx]) for idx in idxs[:-1]]
         if len(model_ids) == 0:
             return paths
         for i in range(len(model_ids)):
             chunk = slice(idxs[i], idxs[i + 1])
             s = np.concatenate([p["observations"][:-1] for p in paths[chunk]])
-            a = np.concatenate([p["actions"][:-1] for p in paths[chunk]])
+            a = np.clip(np.concatenate([p["actions"][:-1] for p in paths[chunk]]), -1.0, 1.0)
             sp = np.concatenate([p["observations"][1:] for p in paths[chunk]])
             preds = []
 
             for idx, model in enumerate(self.ensemble):
-                preds.append(sp if idx == model_ids[i] else model.predict_batched(s, a))
+                preds.append(sp if idx == model_ids[i] else model.predict_batched(s, a, batch_size=4096))
 
             pred_err = np.zeros(s.shape[0])
             for idx_1 in range(len(self.ensemble)):
@@ -116,7 +122,7 @@ class MOReL:
                     if idx_2 > idx_1:
                         error = preds[idx_1] - preds[idx_2]
                         if self.disc_scale is not None:
-                            error *= self.disc_scale
+                            error = error * self.disc_scale
                         model_err = np.linalg.norm(error, axis=-1)
                         pred_err = np.maximum(pred_err, model_err)
 
@@ -124,14 +130,14 @@ class MOReL:
                 path_err = pred_err[: path["observations"].shape[0] - 1]
                 pred_err = pred_err[path["observations"].shape[0] - 1 :]
                 violations = np.where(path_err > self.threshold)[0]
-                truncated = not len(violations) == 0
-                T = violations[0] + 1 if truncated else path["observations"].shape[0]
+                truncated = len(violations) > 0
+                T = int(violations[0]) + 1 if truncated else path["observations"].shape[0]
                 T = max(4, T)  # we don't want corner cases of very short truncation
                 path["observations"] = path["observations"][:T]
                 path["actions"] = path["actions"][:T]
                 path["rewards"] = path["rewards"][:T]
-                path["terminated"] = False if T == path["observations"].shape[0] else True
                 if truncated:
+                    path["terminated"] = True
                     path["rewards"][-1] += self.penalty
                     paths_truncated += 1
         self.logger.log("paths_truncated", paths_truncated)
@@ -145,8 +151,8 @@ class MOReL:
     def count_samples(self, paths):
         return np.concatenate([p["observations"] for p in paths]).shape[0]
 
-    def train_step(self, n, init_states, gamma, gae_lambda):
-        paths, paths_model = self.agent.sample_trajectories(n, init_states, self.obs_scale)
+    def train_step(self, n, init_states, gamma, gae_lambda, horizon=1e6):
+        paths, paths_model = self.agent.sample_trajectories(n, init_states, self.obs_scale, horizon=horizon)
         self.logger.log("paths_init", len(paths))
         self.logger.log("samples_init", self.count_samples(paths))
         if self.threshold is not None:
@@ -156,33 +162,79 @@ class MOReL:
         paths = self.normalize_paths(paths, self.obs_scale)
         return self.agent.train_step(n, paths, gamma, gae_lambda)
 
+    def _get_eval_envs(self, eval_rollouts):
+        if eval_rollouts <= 1:
+            return [self.agent.env]
+        existing = getattr(self, "_eval_envs", None)
+        if existing is None:
+            existing = [self.agent.env]
+            self._eval_envs = existing
+        if len(existing) < eval_rollouts:
+            env_id = getattr(self.agent.env, "env_id", None)
+            if env_id is not None:
+                from envs.gym_env import GymEnv
+
+                base_seed = int(self.agent.seed) if self.agent.seed is not None else 123
+                try:
+                    for idx in range(len(existing), eval_rollouts):
+                        env_i = GymEnv(env_id)
+                        env_i.set_seed(base_seed + 1000 * idx)
+                        existing.append(env_i)
+                except Exception:
+                    pass
+        return existing[:eval_rollouts]
+
+    def _eval_actions(self, obs_batch):
+        scaled = scale_obs(obs_batch, self.obs_scale)
+        policy = self.agent.policy
+        with torch.no_grad():
+            obs_t = torch.as_tensor(scaled, dtype=torch.float32, device=policy.device)
+            mean = policy.forward(obs_t)
+            if hasattr(policy, "log_actions"):
+                if isinstance(policy.out_fn, str):
+                    mean = torch.clamp(mean, min=-1, max=1)
+                elif policy.out_fn is not None:
+                    mean = policy.out_fn(mean * policy.weight)
+            return mean.cpu().numpy()
+
+    def close(self):
+        for env in getattr(self, "_eval_envs", [])[1:]:
+            try:
+                env.env.close()
+            except Exception:
+                pass
+        self._eval_envs = [self.agent.env]
+
     def eval(self, eval_rollouts):
-        paths = []
-        steps_terminated_eval = []
-        rewards_p = []
+        envs = self._get_eval_envs(eval_rollouts)
+        horizon = self.agent.env.horizon
+        if len(envs) == eval_rollouts and eval_rollouts > 1:
+            obs = np.stack([np.asarray(e.reset(), dtype=np.float32) for e in envs], axis=0)
+            returns = np.zeros(eval_rollouts, dtype=np.float64)
+            active = np.ones(eval_rollouts, dtype=bool)
+            for _ in range(horizon):
+                active_idx = np.flatnonzero(active)
+                if active_idx.size == 0:
+                    break
+                actions = self._eval_actions(obs[active_idx])
+                for k, idx in enumerate(active_idx):
+                    next_o, r, done, _ = envs[idx].step(actions[k])
+                    obs[idx] = next_o
+                    returns[idx] += r
+                    if done:
+                        active[idx] = False
+            return float(np.mean(returns))
+
         returns = []
-        for ep in range(eval_rollouts):
-            self.agent.env.reset()
-            observations = []
-            actions = []
-            rewards = []
+        for _ in range(eval_rollouts):
+            o = np.asarray(self.agent.env.reset(), dtype=np.float32)
+            p_return = 0.0
             t = 0
             done = False
-            p_return = 0
-            while t < self.agent.env.horizon and done is False:
-                o = self.agent.env.get_obs()
-                a = self.agent.policy.get_action(scale_obs(o, self.obs_scale))
-                if type(a) is list:
-                    a = a[1]["evaluation"]
-                next_o, r, done, _ = self.agent.env.step(a)
-                rewards_p.append(r)
+            while t < horizon and not done:
+                a = self._eval_actions(o.reshape(1, -1))[0]
+                o, r, done, _ = self.agent.env.step(a)
                 p_return += r
-                t = t + 1
-                observations.append(o)
-                actions.append(a)
-                rewards.append(r)
-            steps_terminated_eval.append(t)
+                t += 1
             returns.append(p_return)
-            path = dict(observations=np.array(observations), actions=np.array(actions), rewards=np.array(rewards))
-            paths.append(path)
-        return np.mean([np.sum(p["rewards"]) for p in paths])
+        return float(np.mean(returns))

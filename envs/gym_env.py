@@ -1,9 +1,22 @@
 """
 Adapted from https://github.com/aravindr93/mjrl/tree/v2/projects/morel
-Wrapper around a gym env that provides convenience functions
+Wrapper around a gym or gymnasium env that provides convenience functions.
+Prefers legacy `gym` (e.g. Hopper-v2 with mujoco_py) when available, and falls
+back cleanly to `gymnasium` (mapping *-v2 -> *-v4 with native mujoco) when
+legacy `gym`/`mujoco_py` is not installed (e.g. Google Colab or Apple Silicon).
 """
 
-import gym
+import numpy as np
+
+try:
+    import gym as _legacy_gym
+except ImportError:
+    _legacy_gym = None
+
+try:
+    import gymnasium as _gymnasium
+except ImportError:
+    _gymnasium = None
 
 
 class EnvSpec(object):
@@ -13,23 +26,48 @@ class EnvSpec(object):
         self.horizon = horizon
 
 
+def _make_env(env_spec, env_kwargs=None):
+    kwargs = env_kwargs or {}
+    if isinstance(env_spec, str):
+        if _legacy_gym is not None:
+            try:
+                return _legacy_gym.make(env_spec, **kwargs), False
+            except Exception as legacy_err:
+                if _gymnasium is None:
+                    raise legacy_err
+        if _gymnasium is not None:
+            candidates = [env_spec]
+            if env_spec.endswith("-v2"):
+                candidates.append(env_spec[:-3] + "-v4")
+            last_err = None
+            for cand in candidates:
+                try:
+                    env = _gymnasium.make(cand, **kwargs)
+                    if cand != env_spec:
+                        print(f"[GymEnv] Legacy {env_spec} unavailable; using gymnasium '{cand}'")
+                    return env, True
+                except Exception as err:
+                    last_err = err
+            raise last_err
+        raise ImportError("Neither `gym` nor `gymnasium` is installed.")
+    if _legacy_gym is not None and isinstance(env_spec, _legacy_gym.Env):
+        return env_spec, False
+    if _gymnasium is not None and isinstance(env_spec, _gymnasium.Env):
+        return env_spec, True
+    if callable(env_spec):
+        env = env_spec(**kwargs)
+        is_gymnasium = _gymnasium is not None and isinstance(env, _gymnasium.Env)
+        return env, is_gymnasium
+    raise AttributeError(f"Unsupported environment format: {type(env_spec)}")
+
+
 class GymEnv(object):
     def __init__(self, env, env_kwargs=None, obs_dim=None, *args, **kwargs):
-        # get the correct env behavior
-        if isinstance(env, str):
-            if env_kwargs is not None:
-                env = gym.make(env, **env_kwargs)
-            else:
-                env = gym.make(env)
-        elif isinstance(env, gym.Env):
-            env = env
-        elif callable(env):
-            env = env(**env_kwargs)
-        else:
-            print("Unsupported environment format")
-            raise AttributeError
-
+        env, is_gymnasium = _make_env(env, env_kwargs=env_kwargs)
         self.env = env
+        self._is_gymnasium = is_gymnasium
+        self._pending_seed = None
+        self._last_obs = None
         self.env_id = env.spec.id
 
         try:
@@ -37,14 +75,15 @@ class GymEnv(object):
         except AttributeError:
             self._horizon = env.spec._horizon
 
+        unwrapped = getattr(self.env, "unwrapped", getattr(self.env, "env", self.env))
         try:
-            self._action_dim = self.env.env.action_dim
+            self._action_dim = unwrapped.action_dim
         except AttributeError:
             self._action_dim = self.env.action_space.shape[0]
 
         if obs_dim is None:
             try:
-                self._observation_dim = self.env.env.obs_dim
+                self._observation_dim = unwrapped.obs_dim
             except AttributeError:
                 self._observation_dim = self.env.observation_space.shape[0]
         else:
@@ -91,22 +130,35 @@ class GymEnv(object):
         return self._horizon
 
     def reset(self, seed=None):
+        if self._is_gymnasium:
+            use_seed = seed if seed is not None else self._pending_seed
+            self._pending_seed = None
+            obs, _ = self.env.reset(seed=use_seed) if use_seed is not None else self.env.reset()
+            self._last_obs = np.asarray(obs, dtype=np.float32)
+            return self._last_obs
         try:
             self.env._elapsed_steps = 0
-            return self.env.env.reset_model(seed=seed)
+            obs = self.env.env.reset_model(seed=seed)
         except Exception:
             if seed is not None:
                 self.set_seed(seed)
-            return self.env.reset()
+            obs = self.env.reset()
+        self._last_obs = np.asarray(obs, dtype=np.float32)
+        return self._last_obs
 
     def reset_model(self, seed=None):
         # overloading for legacy code
         return self.reset(seed)
 
     def step(self, action):
-        action = action.clip(self.action_space.low, self.action_space.high)
-        obs, cum_reward, done, ifo = self.env.step(action)
-        return obs, cum_reward, done, ifo
+        action = np.asarray(action, dtype=self.action_space.dtype).clip(self.action_space.low, self.action_space.high)
+        if self._is_gymnasium:
+            obs, cum_reward, terminated, truncated, ifo = self.env.step(action)
+            done = bool(terminated or truncated)
+        else:
+            obs, cum_reward, done, ifo = self.env.step(action)
+        self._last_obs = np.asarray(obs, dtype=np.float32)
+        return self._last_obs, float(cum_reward), done, ifo
 
     def render(self):
         try:
@@ -116,13 +168,19 @@ class GymEnv(object):
             self.env.render()
 
     def set_seed(self, seed=123):
+        if self._is_gymnasium:
+            self._pending_seed = int(seed)
+            return
         try:
             self.env.seed(seed)
         except AttributeError:
             self.env._seed(seed)
 
     def get_obs(self):
-        return self.env.env._get_obs()
+        unwrapped = getattr(self.env, "unwrapped", getattr(self.env, "env", self.env))
+        if hasattr(unwrapped, "_get_obs"):
+            return np.asarray(unwrapped._get_obs(), dtype=np.float32)
+        return self._last_obs
 
     def get_env_infos(self):
         try:

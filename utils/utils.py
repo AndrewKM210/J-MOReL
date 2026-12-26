@@ -16,10 +16,7 @@ def seed_torch(seed=123):
 
 
 def create_output_dir(dir):
-    if not os.path.exists(dir):
-        os.mkdir(dir)
-    if not os.path.exists(dir + "/logs"):
-        os.mkdir(dir + "/logs")
+    os.makedirs(os.path.join(dir, "logs"), exist_ok=True)
 
 
 def update_config(args, job_data):
@@ -40,6 +37,8 @@ def parse_params(args, config):
         assert len(arg) == 2, f"{assert_str}: {'='.join(arg)}"
         param, value = arg[0], ast.literal_eval(arg[1])
         assert param in config.keys(), f"Parameter not found: {param}"
+        if isinstance(config[param], float) and isinstance(value, int):
+            value = float(value)
         assert type(value) is type(config[param]), f"Incorrect type of {param}: {type(value)}"
         config[param] = value
     return config
