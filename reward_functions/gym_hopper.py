@@ -23,15 +23,13 @@ def termination_fn(paths):
         obs = path["observations"]
         height = obs[:, 0]
         angle = obs[:, 1]
-        T = obs.shape[0]
-        t = 0
-        done = False
-        while t < T and not done:
-            done = not (np.isfinite(np.abs(obs[t])).all() and (height[t] > 0.7) and (np.abs(angle[t]) < 0.2))
-            t = t + 1
-            T = t if done else T
-        path["observations"] = path["observations"][:T]
-        path["actions"] = path["actions"][:T]
-        path["rewards"] = path["rewards"][:T]
-        path["terminated"] = done
+        invalid = ~(np.isfinite(obs).all(axis=1) & (height > 0.7) & (np.abs(angle) < 0.2))
+        if invalid.any():
+            T = int(np.argmax(invalid)) + 1
+            path["observations"] = obs[:T]
+            path["actions"] = path["actions"][:T]
+            path["rewards"] = path["rewards"][:T]
+            path["terminated"] = True
+        else:
+            path["terminated"] = False
     return paths

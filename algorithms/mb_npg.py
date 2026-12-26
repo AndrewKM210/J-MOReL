@@ -7,6 +7,7 @@ import torch
 
 import utils.process_samples as process_samples
 from algorithms.npg import NPG
+from utils.batched_ensemble import BatchedEnsemble
 from utils.scaling import scale_obs
 
 
@@ -40,6 +41,13 @@ class ModelBasedNPG(NPG):
         self.baseline.model.to(device)
         self.policy.to(device)
 
+    def _get_batched_ensemble(self, device):
+        key = (tuple(id(m) for m in self.ensemble), str(device))
+        cached = getattr(self, "_batched_ensemble_cache", None)
+        if cached is None or cached[0] != key:
+            self._batched_ensemble_cache = (key, BatchedEnsemble.try_build(self.ensemble, device))
+        return self._batched_ensemble_cache[1]
+
     def is_cuda(self):
         # Check if any of the networks are on GPU
         model_cuda = [model.is_cuda() for model in self.ensemble]
@@ -65,14 +73,16 @@ class ModelBasedNPG(NPG):
         a_max = 1.0
 
         # set policy device to be same as learned model
-        self.policy.to(self.ensemble[0].device)
+        device = self.ensemble[0].device
+        self.policy.to(device)
 
-        for model in self.ensemble:
-            rollouts = policy_rollout(
+        batched_ens = self._get_batched_ensemble(device)
+        if batched_ens is not None:
+            rollouts = policy_rollout_ensemble(
                 num_traj=N,
                 env=self.env,
                 policy=self.policy,
-                model=model,
+                batched_ensemble=batched_ens,
                 horizon=horizon,
                 init_state=init_states,
                 a_max=a_max,
@@ -80,13 +90,30 @@ class ModelBasedNPG(NPG):
                 obs_scale=obs_scale,
             )
             rollouts = self.reward_fn(rollouts)
+            total_traj = rollouts["observations"].shape[0]
+            for i in range(total_traj):
+                paths.append({key: rollouts[key][i, ...] for key in rollouts.keys()})
+        else:
+            for model in self.ensemble:
+                rollouts = policy_rollout(
+                    num_traj=N,
+                    env=self.env,
+                    policy=self.policy,
+                    model=model,
+                    horizon=horizon,
+                    init_state=init_states,
+                    a_max=a_max,
+                    a_min=a_min,
+                    obs_scale=obs_scale,
+                )
+                rollouts = self.reward_fn(rollouts)
 
-            num_traj, horizon, state_dim = rollouts["observations"].shape
-            for i in range(num_traj):
-                path = dict()
-                for key in rollouts.keys():
-                    path[key] = rollouts[key][i, ...]
-                paths.append(path)
+                num_traj, horizon, state_dim = rollouts["observations"].shape
+                for i in range(num_traj):
+                    path = dict()
+                    for key in rollouts.keys():
+                        path[key] = rollouts[key][i, ...]
+                    paths.append(path)
 
         # NOTE: If tasks have termination condition, we will assume that the env has
         # a function that can terminate paths appropriately.
@@ -203,6 +230,82 @@ def policy_rollout(
     paths = dict(observations=obs, actions=act, next_observations=next_obs)
 
     return paths
+
+
+def policy_rollout_ensemble(
+    num_traj,
+    env,
+    policy,
+    batched_ensemble,
+    init_state=None,
+    horizon=1e6,
+    s_min=None,
+    s_max=None,
+    a_min=None,
+    a_max=None,
+    large_value=float(1e3),
+    obs_scale=None,
+):
+    """Step all M ensemble models in parallel via BatchedEnsemble in one horizon loop."""
+    if init_state is None:
+        st0 = torch.from_numpy(np.array([env.reset() for _ in range(num_traj)])).float()
+    elif type(init_state) is np.ndarray:
+        st0 = torch.from_numpy(init_state).float()
+    elif type(init_state) is list:
+        st0 = torch.from_numpy(np.array(init_state)).float()
+    elif type(init_state) is torch.Tensor:
+        st0 = init_state.float()
+    else:
+        raise ValueError(f"Unsupported format for init state: {type(init_state)}")
+
+    horizon = int(min(horizon, env.horizon))
+    device = policy.device
+    M = batched_ensemble.num_models
+    N, s_dim = st0.shape
+    a_dim = policy.action_dim
+
+    st = st0.to(device).unsqueeze(0).expand(M, N, s_dim).contiguous()
+
+    if obs_scale is not None:
+        if type(obs_scale) is tuple:
+            obs_scale = (
+                torch.as_tensor(obs_scale[0], dtype=torch.float32, device=device),
+                torch.as_tensor(obs_scale[1], dtype=torch.float32, device=device),
+            )
+        elif type(obs_scale) is np.ndarray:
+            obs_scale = torch.as_tensor(obs_scale, dtype=torch.float32, device=device)
+
+    large_neg = torch.tensor(-large_value, dtype=torch.float32, device=device)
+    large_pos = torch.tensor(large_value, dtype=torch.float32, device=device)
+    a_min_t = large_neg if a_min is None else torch.as_tensor(a_min, dtype=torch.float32, device=device)
+    a_max_t = large_pos if a_max is None else torch.as_tensor(a_max, dtype=torch.float32, device=device)
+    s_min_t = large_neg if s_min is None else torch.as_tensor(s_min, dtype=torch.float32, device=device)
+    s_max_t = large_pos if s_max is None else torch.as_tensor(s_max, dtype=torch.float32, device=device)
+
+    obs_buf = torch.empty((M, N, horizon, s_dim), dtype=torch.float32, device=device)
+    next_obs_buf = torch.empty((M, N, horizon, s_dim), dtype=torch.float32, device=device)
+    act_buf = torch.empty((M, N, horizon, a_dim), dtype=torch.float32, device=device)
+
+    with torch.no_grad():
+        action_std = torch.exp(policy.log_std)
+        for t in range(horizon):
+            at = policy.forward(scale_obs(st.reshape(M * N, s_dim), obs_scale)).reshape(M, N, a_dim)
+            at = at + torch.randn_like(at) * action_std
+            at = torch.clamp(at, min=large_neg, max=large_pos)
+            at_clipped = torch.clamp(at, min=a_min_t, max=a_max_t)
+            stp1 = batched_ensemble.predict_means_per_model(st, at_clipped)
+            stp1 = torch.clamp(stp1, min=s_min_t, max=s_max_t)
+
+            obs_buf[:, :, t, :] = st
+            act_buf[:, :, t, :] = at
+            next_obs_buf[:, :, t, :] = stp1
+            st = stp1
+
+        obs = obs_buf.reshape(M * N, horizon, s_dim).cpu().numpy()
+        next_obs = next_obs_buf.reshape(M * N, horizon, s_dim).cpu().numpy()
+        act = act_buf.reshape(M * N, horizon, a_dim).cpu().numpy()
+
+    return dict(observations=obs, actions=act, next_observations=next_obs)
 
 
 def enforce_tensor_bounds(torch_tensor, min_val=None, max_val=None, large_value=float(1e4), device=None):

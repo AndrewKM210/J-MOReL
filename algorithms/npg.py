@@ -71,10 +71,28 @@ class NPG(BatchREINFORCE):
         return hvp_flat + regu_coef * vec
 
     def build_Hvp_eval(self, inputs, regu_coef=None, device=None):
+        regu_coef = self.damping if regu_coef is None else regu_coef
+        device = self.policy.device if device is None else device
+        observations, actions = inputs
+        if not isinstance(observations, torch.Tensor):
+            observations = torch.from_numpy(observations).float()
+        observations = observations.to(device)
+        if self.hvp_subsample is not None and self.hvp_subsample < 0.99:
+            num_samples = observations.shape[0]
+            rand_idx = np.random.choice(num_samples, size=int(self.hvp_subsample * num_samples))
+            observations = observations[rand_idx]
+
+        # Precompute KL and its first-order gradient once across all CG iterations
+        mean_kl = self.policy.mean_kl(observations)
+        grad_fo = torch.autograd.grad(mean_kl, self.policy.trainable_params, create_graph=True)
+        flat_grad = torch.cat([g.contiguous().view(-1) for g in grad_fo])
+
         def eval(v):
-            full_inp = inputs + [v] + [regu_coef] + [device]
-            Hvp = self.HVP(*full_inp)
-            return Hvp
+            vec = v.to(device)
+            gvp = torch.sum(flat_grad * vec)
+            hvp = torch.autograd.grad(gvp, self.policy.trainable_params, retain_graph=True)
+            hvp_flat = torch.cat([g.contiguous().view(-1) for g in hvp])
+            return hvp_flat + regu_coef * vec
 
         return eval
 
@@ -88,22 +106,33 @@ class NPG(BatchREINFORCE):
         t_gLL = 0.0
         t_FIM = 0.0
 
+        # Move batch tensors to policy device once (avoids 26x CPU->GPU copies in CG)
+        device = self.policy.device
+        obs_t = torch.as_tensor(observations, dtype=torch.float32, device=device)
+        act_t = torch.as_tensor(actions, dtype=torch.float32, device=device)
+        adv_t = torch.as_tensor(advantages, dtype=torch.float32, device=device)
+
         # Optimization algorithm
         # --------------------------
-        pg_surr = self.pg_surrogate(observations, actions, advantages)
-        surr_before = pg_surr.to("cpu").data.numpy().ravel()[0]
-        old_mean = self.policy.forward(observations).detach().clone()
-        old_log_std = self.policy.log_std.detach().clone()
-
-        # VPG
+        # VPG (also yields surr_before without an extra forward pass or leaked graph)
         ts = timer.time()
-        vpg_grad = self.flat_vpg(observations, actions, advantages)
+        pg_surr = self.pg_surrogate(obs_t, act_t, adv_t)
+        surr_before = float(pg_surr.detach().item())
+        vpg_grad = torch.cat(
+            [g.contiguous().view(-1) for g in torch.autograd.grad(pg_surr, self.policy.trainable_params)]
+        )
+        del pg_surr
         t_gLL += timer.time() - ts
+
+        with torch.no_grad():
+            old_mean = self.policy.forward(obs_t).detach().clone()
+            old_log_std = self.policy.log_std.detach().clone()
 
         # NPG
         ts = timer.time()
-        hvp = self.build_Hvp_eval([observations, actions], regu_coef=self.damping, device=vpg_grad.device)
+        hvp = self.build_Hvp_eval([obs_t, act_t], regu_coef=self.damping, device=vpg_grad.device)
         npg_grad = cg_solve(f_Ax=hvp, b=vpg_grad, x_0=vpg_grad.clone(), cg_iters=self.iters)
+        del hvp
         t_FIM += timer.time() - ts
 
         # Step size computation
@@ -122,9 +151,10 @@ class NPG(BatchREINFORCE):
         curr_params = self.policy.get_param_values()
         new_params = curr_params + alpha * npg_grad
         self.policy.set_param_values(new_params.clone())
-        pg_surr = self.pg_surrogate(observations, actions, advantages)
-        surr_after = pg_surr.to("cpu").data.numpy().ravel()[0]
-        kl_divergence = self.kl_old_new(observations, old_mean, old_log_std)
+        with torch.no_grad():
+            pg_surr = self.pg_surrogate(obs_t, act_t, adv_t)
+            surr_after = float(pg_surr.item())
+        kl_divergence = self.kl_old_new(obs_t, old_mean, old_log_std)
 
         # Log information
         if self.save_logs:

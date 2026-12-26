@@ -17,15 +17,5 @@ def reward_fn(paths):
 
 def termination_fn(paths):
     for path in paths:
-        obs = path["observations"]
-        T = obs.shape[0]
-        t = 0
-        done = False
-        while t < T and not done:
-            t = t + 1
-            T = t if done else T
-        path["observations"] = path["observations"][:T]
-        path["actions"] = path["actions"][:T]
-        path["rewards"] = path["rewards"][:T]
-        path["terminated"] = done
+        path["terminated"] = False
     return paths

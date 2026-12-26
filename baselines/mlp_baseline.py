@@ -144,7 +144,7 @@ def fit_data(model, x, y, optimizer, loss_func, batch_size, epochs, device="cpu"
             data_idx = rand_idx[mb * batch_size : (mb + 1) * batch_size]
             batch_x = x[data_idx]
             batch_y = y[data_idx]
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
             yhat = model(batch_x)
             loss = loss_func(yhat, batch_y)
             loss.backward()

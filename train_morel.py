@@ -31,6 +31,10 @@ SCALING_JACOBIAN = "jacobian"
 environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
 environ["MKL_THREADING_LAYER"] = "GNU"
 
+if torch.cuda.is_available():
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+
 
 class _CPUUnpickler(pickle.Unpickler):
     def find_class(self, module, name):
@@ -317,10 +321,10 @@ def train_morel(ensemble, paths, config):
 
     # Policy optimization loop
     avg_eval_score = 0
+    agent.to(config.device)
 
     for outer_iter in range(start_iter, config.num_iter):
         print(f"\nPolicy optimization step {outer_iter}")
-        agent.to(config.device)
 
         # Sample initial states from full pool (do not overwrite init_states_buffer)
         buffer_rand_idx = np.random.choice(len(init_states_buffer), size=config.update_paths, replace=True).tolist()
@@ -337,6 +341,7 @@ def train_morel(ensemble, paths, config):
         if config.eval_rollouts > 0 and do_eval:
             agent.policy.to("cpu")
             eval_score = morel.eval(config.eval_rollouts)
+            agent.policy.to(config.device)
             logger.log("eval_score", eval_score)
             last_100_eval_scores.append(eval_score)
             if len(last_100_eval_scores) > 100:

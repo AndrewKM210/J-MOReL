@@ -2,6 +2,7 @@ import numpy as np
 import torch
 from scipy.stats import percentileofscore, scoreatpercentile
 from tqdm import tqdm
+from utils.batched_ensemble import BatchedEnsemble
 from utils.scaling import scale_obs
 
 
@@ -93,42 +94,81 @@ class MOReL:
         self.ensemble = self.agent.ensemble
         return s, a, sp
 
+    def _get_batched_ensemble(self):
+        key = (tuple(id(m) for m in self.ensemble), str(self.device))
+        cached = getattr(self, "_batched_ensemble_cache", None)
+        if cached is None or cached[0] != key:
+            self._batched_ensemble_cache = (key, BatchedEnsemble.try_build(self.ensemble, self.device))
+        return self._batched_ensemble_cache[1]
+
     def penalize_trajectories(self, paths, paths_model):
         if self.penalty is None or len(self.ensemble) <= 1 or len(paths) == 0:
             return paths
 
-        # Optimization: (~5x faster)
+        # Optimization:
         #  - Don't predict again with the model that generated the trajectory
-        #  - Predict chunks of paths, instead of path by path
+        #  - Predict chunks of paths in parallel across models on GPU and transfer only 1D max disagreement
         paths_truncated = 0
         paths_model = np.array(paths_model)
         idxs = [0] + list(np.where(paths_model[:-1] != paths_model[1:])[0] + 1) + [len(paths)]
         model_ids = [int(paths_model[idx]) for idx in idxs[:-1]]
         if len(model_ids) == 0:
             return paths
+
+        batched_ens = self._get_batched_ensemble()
+        disc_scale_t = None
+        if batched_ens is not None and self.disc_scale is not None:
+            disc_scale_t = torch.as_tensor(self.disc_scale, dtype=torch.float32, device=batched_ens.device).view(
+                1, 1, -1
+            )
+
         for i in range(len(model_ids)):
             chunk = slice(idxs[i], idxs[i + 1])
             s = np.concatenate([p["observations"][:-1] for p in paths[chunk]])
             a = np.clip(np.concatenate([p["actions"][:-1] for p in paths[chunk]]), -1.0, 1.0)
             sp = np.concatenate([p["observations"][1:] for p in paths[chunk]])
-            preds = []
 
-            for idx, model in enumerate(self.ensemble):
-                preds.append(sp if idx == model_ids[i] else model.predict_batched(s, a, batch_size=4096))
+            if batched_ens is not None:
+                n_trans = s.shape[0]
+                batch_size = 16384
+                pred_err = np.empty(n_trans, dtype=np.float32)
+                M = batched_ens.num_models
+                with torch.no_grad():
+                    for start in range(0, n_trans, batch_size):
+                        end = min(start + batch_size, n_trans)
+                        s_b = torch.as_tensor(s[start:end], dtype=torch.float32, device=batched_ens.device)
+                        a_b = torch.as_tensor(a[start:end], dtype=torch.float32, device=batched_ens.device)
+                        sp_b = torch.as_tensor(sp[start:end], dtype=torch.float32, device=batched_ens.device)
+                        preds = batched_ens.predict_means_shared(s_b, a_b)  # (M, B, D)
+                        preds[model_ids[i]] = sp_b
+                        if disc_scale_t is not None:
+                            preds = preds * disc_scale_t
+                        err_b = torch.zeros(end - start, dtype=torch.float32, device=batched_ens.device)
+                        for idx_1 in range(M):
+                            for idx_2 in range(idx_1 + 1, M):
+                                d = torch.linalg.norm(preds[idx_1] - preds[idx_2], dim=-1)
+                                err_b = torch.maximum(err_b, d)
+                        pred_err[start:end] = err_b.cpu().numpy()
+            else:
+                preds = []
+                for idx, model in enumerate(self.ensemble):
+                    preds.append(sp if idx == model_ids[i] else model.predict_batched(s, a, batch_size=4096))
 
-            pred_err = np.zeros(s.shape[0])
-            for idx_1 in range(len(self.ensemble)):
-                for idx_2 in range(len(self.ensemble)):
-                    if idx_2 > idx_1:
-                        error = preds[idx_1] - preds[idx_2]
-                        if self.disc_scale is not None:
-                            error = error * self.disc_scale
-                        model_err = np.linalg.norm(error, axis=-1)
-                        pred_err = np.maximum(pred_err, model_err)
+                pred_err = np.zeros(s.shape[0])
+                for idx_1 in range(len(self.ensemble)):
+                    for idx_2 in range(len(self.ensemble)):
+                        if idx_2 > idx_1:
+                            error = preds[idx_1] - preds[idx_2]
+                            if self.disc_scale is not None:
+                                error = error * self.disc_scale
+                            model_err = np.linalg.norm(error, axis=-1)
+                            pred_err = np.maximum(pred_err, model_err)
 
+            offset = 0
             for path in paths[chunk]:
-                path_err = pred_err[: path["observations"].shape[0] - 1]
-                pred_err = pred_err[path["observations"].shape[0] - 1 :]
+                n_steps = path["observations"].shape[0] - 1
+                path_err = pred_err[offset : offset + n_steps]
+                offset += n_steps
                 violations = np.where(path_err > self.threshold)[0]
                 truncated = len(violations) > 0
                 T = int(violations[0]) + 1 if truncated else path["observations"].shape[0]
