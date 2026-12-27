@@ -7,11 +7,12 @@ from utils.scaling import scale_obs
 
 
 class MOReL:
-    def __init__(self, agent, ensemble, penalty, logger, device):
+    def __init__(self, agent, ensemble, penalty, logger, device, terminate_on_trunc=False):
         self.device = device
         self.agent = agent
         self.ensemble = ensemble
         self.penalty = penalty
+        self.terminate_on_trunc = terminate_on_trunc
         self.obs_scale = None
         self.disc_scale = None
         self.threshold = None
@@ -177,9 +178,16 @@ class MOReL:
                 path["actions"] = path["actions"][:T]
                 path["rewards"] = path["rewards"][:T]
                 if truncated:
-                    path["terminated"] = True
                     path["rewards"][-1] += self.penalty
                     paths_truncated += 1
+                if self.terminate_on_trunc:
+                    if truncated:
+                        path["terminated"] = True
+                else:
+                    # Matches original Kidambi et al. (mjrl) MOReL & msc_thesis:
+                    # keep terminated=False so GAE bootstraps V(s_T) and the
+                    # truncation penalty stays purely `self.penalty` (not `self.penalty - V(s_T)`).
+                    path["terminated"] = False
         self.logger.log("paths_truncated", paths_truncated)
         return paths
 

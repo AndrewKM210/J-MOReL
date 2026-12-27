@@ -239,7 +239,14 @@ def train_morel(ensemble, paths, config):
     )
 
     # Define MOReL
-    morel = MOReL(agent, ensemble, config.penalty, logger, config.device)
+    morel = MOReL(
+        agent,
+        ensemble,
+        config.penalty,
+        logger,
+        config.device,
+        terminate_on_trunc=bool(config.get("terminate_on_trunc", False)),
+    )
     s, a, sp = morel.select_elite(s, a, sp, num_elite=4)
     ensemble = morel.ensemble
 
@@ -429,6 +436,11 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--resume", action="store_true", help="resume from checkpoint.pt in --output or --backup_dir if present"
+    )
+    parser.add_argument(
+        "--terminate_on_trunc",
+        action="store_true",
+        help="mark truncated/fallen paths terminated=True in GAE (default False matches original MOReL & msc_thesis)",
     )
 
     # Unpack args and config
