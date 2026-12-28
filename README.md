@@ -1,6 +1,6 @@
-# J-MOReL: Disagreement Scaling, State Normalization, and Pessimism Calibration in Offline MBRL
+# J-MOReL: Balancing Ensemble Disagreement in Offline MBRL
 
-> **Frozen Paper Repository** — This repository is frozen to reproduce the exact experiments and results reported in our paper (*Disagreement Scaling, State Normalization, and Pessimism Calibration in Offline Model-Based Reinforcement Learning*, Mackay, Hollenstein, and Piater) and MSc thesis ([ULB Innsbruck](https://ulb-dok.uibk.ac.at/ulbtirolhs/content/titleinfo/12445583)). Future modernized development (e.g., Gymnasium-native / refactored codebase) will be maintained in a separate repository.
+> **Frozen Paper Repository** — This repository is frozen to reproduce the exact experiments and results reported in our paper (*Balancing Ensemble Disagreement in Offline Model-Based Reinforcement Learning*, Mackay, Hollenstein, and Piater) and MSc thesis ([ULB Innsbruck](https://ulb-dok.uibk.ac.at/ulbtirolhs/content/titleinfo/12445583)). Future modernized development (e.g., Gymnasium-native / refactored codebase) will be maintained in a separate repository.
 
 ## Overview
 
@@ -15,21 +15,21 @@ This repository provides a clean, modular reimplementation and extension of **MO
 
 Every run uses an independently trained `4`-elite (`7` trained) Var-$\mathcal{M}$ ensemble per seed (`123, 246, ..., 1230`) and a single locked pessimism coefficient $\beta$ across all `10` seeds.
 
-| Dataset | Environment | K-MOReL | J-MOReL ($\beta$) | Var-MOReL | COMBO | MOReL |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| random | HalfCheetah | 43.0 ± 3.0 | 41.5 ± 1.9 (`35`) | **45.3 ± 3.1** | 38.8 ± 3.7 | 25.6 |
-| random | Hopper | 33.0 ± 13.0 | 30.8 ± 15.1 (`75`) | 25.6 ± 17.8 | 17.9 ± 1.4 | **53.6** |
-| random | Walker2d | 31.4 ± 10.9 | 27.4 ± 13.3 (`7.5`) | 8.8 ± 5.4 | 7.0 ± 3.6 | **37.3** |
-| med-replay | HalfCheetah | 57.8 ± 1.9 | **58.1 ± 2.0** (`25`) | 54.0 ± 2.0 | 55.1 ± 1.0 | 40.2 |
-| med-replay | Hopper | 90.7 ± 23.0 | **98.6 ± 7.6** (`10`) | 82.7 ± 16.0 | 89.5 ± 1.8 | 93.6 |
-| med-replay | Walker2d | **77.1 ± 13.2** | 75.0 ± 13.9 (`5`) | 47.0 ± 23.3 | 56.0 ± 8.6 | 49.8 |
-| medium | HalfCheetah | 57.8 ± 1.5 | **57.9 ± 2.1** (`25`) | 55.2 ± 2.4 | 54.2 ± 1.5 | 42.1 |
-| medium | Hopper | 102.1 ± 1.9 | 97.1 ± 9.0 (`10`) | **102.6 ± 3.9** | 97.2 ± 2.2 | 95.4 |
-| medium | Walker2d | **94.3 ± 4.9** | 89.6 ± 12.5 (`10`) | 73.9 ± 14.1 | 81.9 ± 2.8 | 77.8 |
-| med-expert | HalfCheetah | 62.6 ± 5.1 | 65.7 ± 3.3 (`25`) | 61.3 ± 2.3 | **90.0 ± 5.6** | 53.3 |
-| med-expert | Hopper | **116.0 ± 1.0** | 106.6 ± 22.5 (`20`) | 110.6 ± 6.5 | 111.1 ± 2.9 | 108.7 |
-| med-expert | Walker2d | 98.6 ± 24.0 | **105.3 ± 21.6** (`20`) | 70.9 ± 19.9 | 103.3 ± 5.6 | 95.6 |
-| **Average** | **All 12 tasks** | **72.0** | **71.2** | 61.5 | 66.8 | 64.4 |
+| Dataset | Environment | K-MOReL | J-MOReL ($\beta$) | Var-MOReL | COMBO | MOReL | MOPO |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| random | HalfCheetah | 43.0 ± 3.0 | 41.5 ± 1.9 (`35`) | **45.3 ± 3.1** | 38.8 ± 3.7 | 25.6 | 35.4 ± 2.5 |
+| random | Hopper | 33.0 ± 13.0 | 30.8 ± 15.1 (`75`) | 25.6 ± 17.8 | 17.9 ± 1.4 | **53.6** | 11.7 ± 0.4 |
+| random | Walker2d | 31.4 ± 10.9 | 27.4 ± 13.3 (`7.5`) | 8.8 ± 5.4 | 7.0 ± 3.6 | **37.3** | 13.6 ± 2.6 |
+| med-replay | HalfCheetah | 57.8 ± 1.9 | **58.1 ± 2.0** (`25`) | 54.0 ± 2.0 | 55.1 ± 1.0 | 40.2 | 53.1 ± 2.0 |
+| med-replay | Hopper | 90.7 ± 23.0 | **98.6 ± 7.6** (`10`) | 82.7 ± 16.0 | 89.5 ± 1.8 | 93.6 | 67.5 ± 24.7 |
+| med-replay | Walker2d | **77.1 ± 13.2** | 75.0 ± 13.9 (`5`) | 47.0 ± 23.3 | 56.0 ± 8.6 | 49.8 | 39.0 ± 9.6 |
+| medium | HalfCheetah | 57.8 ± 1.5 | **57.9 ± 2.1** (`25`) | 55.2 ± 2.4 | 54.2 ± 1.5 | 42.1 | 42.3 ± 1.6 |
+| medium | Hopper | 102.1 ± 1.9 | 97.1 ± 9.0 (`10`) | **102.6 ± 3.9** | 97.2 ± 2.2 | 95.4 | 28.0 ± 12.4 |
+| medium | Walker2d | **94.3 ± 4.9** | 89.6 ± 12.5 (`10`) | 73.9 ± 14.1 | 81.9 ± 2.8 | 77.8 | 17.8 ± 19.3 |
+| med-expert | HalfCheetah | 62.6 ± 5.1 | 65.7 ± 3.3 (`25`) | 61.3 ± 2.3 | **90.0 ± 5.6** | 53.3 | 63.3 ± 38.0 |
+| med-expert | Hopper | **116.0 ± 1.0** | 106.6 ± 22.5 (`20`) | 110.6 ± 6.5 | 111.1 ± 2.9 | 108.7 | 23.7 ± 6.0 |
+| med-expert | Walker2d | 98.6 ± 24.0 | **105.3 ± 21.6** (`20`) | 70.9 ± 19.9 | 103.3 ± 5.6 | 95.6 | 44.6 ± 12.9 |
+| **Average** | **All 12 tasks** | **72.0** | **71.2** | 61.5 | 66.8 | 64.4 | 36.7 |
 
 ## Setup
 
@@ -69,7 +69,13 @@ python scripts/download_d4rl.py --all --output_dir datasets
 
 Ensembles for **J-MOReL** must be trained on **raw, unscaled datasets** so that no hidden `0.02` velocity mask enters the dynamics Jacobian through the chain rule. `train_morel.py` accepts either `.pkl` ensembles or pickle-free `.safetensors` directories (`ensemble.safetensors` + `metadata.json`, exported via `dynamics-ensembles-rl/models/safetensors_io.py`):
 
-- To train an unscaled Var-$\mathcal{M}$ ensemble from scratch, use [dynamics-ensembles-rl](https://github.com/AndrewKM210/dynamics-ensembles-rl):
+- **Pre-trained ensembles (HuggingFace Hub):** All 120 unscaled 7-member Var-$\mathcal{M}$ ensembles (`12 tasks × 10 seeds`) are hosted in SafeTensors format at [AndrewKM210/dynamics-ensembles-rl](https://huggingface.co/AndrewKM210/dynamics-ensembles-rl). Download a task/seed folder with `huggingface_hub` and pass the folder directly to `--ensemble_path`:
+  ```bash
+  hf download AndrewKM210/dynamics-ensembles-rl \
+      --include "d4rl_v0/halfcheetah_medium/seed_123/*" \
+      --local-dir ensembles
+  ```
+- **Train from scratch:** Use [dynamics-ensembles-rl](https://github.com/AndrewKM210/dynamics-ensembles-rl):
   ```bash
   python dynamics-ensembles-rl/train_ensemble.py \
       --dataset halfcheetah-medium-v0 \
@@ -77,7 +83,7 @@ Ensembles for **J-MOReL** must be trained on **raw, unscaled datasets** so that 
       --config dynamics-ensembles-rl/configs/halfcheetah_pnn.yaml \
       --output ensembles/halfcheetah_medium_123.pkl
   ```
-- To convert legacy velocity-scaled (`0.02`) thesis ensembles into mathematically equivalent unscaled-input ensembles without retraining, use `convert_thesis_ensemble.py`:
+- **Convert legacy ensembles:** To convert velocity-scaled (`0.02`) thesis ensembles into mathematically equivalent unscaled-input ensembles without retraining, use `convert_thesis_ensemble.py`:
   ```bash
   python convert_thesis_ensemble.py --input old_scaled_ensemble.pickle --output ensembles/halfcheetah_medium_123.pkl
   ```
