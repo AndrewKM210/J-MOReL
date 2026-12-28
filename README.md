@@ -8,7 +8,7 @@ This repository provides a clean, modular reimplementation and extension of **MO
 
 - **Per-dimension state normalization (`--obs_scale znorm`)**: Normalizes all policy input states using dataset mean and mean absolute deviation (MAD), paired with adjusted NPG update settings (`normalized_step_size=0.002`, `25` CG iterations).
 - **Supervised $k$-scaling (`--disc_scale k`, K-MOReL)**: Scales velocity disagreement coordinates by $k = \sigma_{dx}/\sigma_{dv}$.
-- **Automatic Jacobian scaling (`--disc_scale jacobian`, J-MOReL)**: Computes domain-agnostic per-coordinate sensitivity weights $c_m = (\operatorname{mean}\operatorname{diag}(J J^\top) + \epsilon)^{-1/2}$ in raw, unscaled state space without requiring labeled velocity indices.
+- **Automatic Jacobian scaling (`--disc_scale jacobian`, J-MOReL)**: Computes domain-agnostic per-coordinate sensitivity weights $c_m = (\mathrm{mean}(\mathrm{diag}(J J^\top)) + \epsilon)^{-1/2}$ in raw, unscaled state space without requiring labeled velocity indices.
 - **Performance & reproducibility utilities**: GPU-batched ensemble rollouts (`utils/batched_ensemble.py`), precomputed NPG HVP, atomic checkpointing & resumption (`--resume`), multi-GPU sweep runner (`vast_runner.py`), and live HTTP progress monitor (`monitor_server.py`). See [docs/optimization_report.md](docs/optimization_report.md) for measured speedups and VRAM reductions.
 
 ## Verified 12-Task D4RL-v0 Results (10 Seeds, OpenAI Gym `-v2`)
