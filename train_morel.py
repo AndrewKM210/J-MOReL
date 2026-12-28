@@ -44,21 +44,26 @@ class _CPUUnpickler(pickle.Unpickler):
 
 
 def load_ensemble(ensemble_path, device):
-    with open(ensemble_path, "rb") as f:
-        loaded = _CPUUnpickler(f).load()
-    if type(loaded) is tuple and len(loaded) == 2:
-        ensemble, metadata = loaded
-    elif isinstance(loaded, list):
-        ensemble, metadata = loaded, {}
+    if os.path.isdir(ensemble_path) or str(ensemble_path).endswith(".safetensors"):
+        from models.safetensors_io import load_ensemble_safetensors
+
+        ensemble, metadata = load_ensemble_safetensors(ensemble_path, device=device)
     else:
-        raise ValueError(f"Unsupported ensemble format in {ensemble_path}: {type(loaded)}")
-    for m in ensemble:
-        m.to(device)
-        m.device = device
-        for attr in ("s_shift", "s_scale", "a_shift", "a_scale", "out_shift", "out_scale", "mask"):
-            val = getattr(m.nn, attr, None)
-            if isinstance(val, torch.Tensor):
-                setattr(m.nn, attr, val.to(device))
+        with open(ensemble_path, "rb") as f:
+            loaded = _CPUUnpickler(f).load()
+        if type(loaded) is tuple and len(loaded) == 2:
+            ensemble, metadata = loaded
+        elif isinstance(loaded, list):
+            ensemble, metadata = loaded, {}
+        else:
+            raise ValueError(f"Unsupported ensemble format in {ensemble_path}: {type(loaded)}")
+        for m in ensemble:
+            m.to(device)
+            m.device = device
+            for attr in ("s_shift", "s_scale", "a_shift", "a_scale", "out_shift", "out_scale", "mask"):
+                val = getattr(m.nn, attr, None)
+                if isinstance(val, torch.Tensor):
+                    setattr(m.nn, attr, val.to(device))
     if "obs_mask" in metadata.keys():  # for deprecated ensembles
         metadata.pop("obs_mask")
     for model in ensemble:

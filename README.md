@@ -65,9 +65,9 @@ python scripts/download_d4rl.py --dataset halfcheetah-medium-v0 --output_dir dat
 python scripts/download_d4rl.py --all --output_dir datasets
 ```
 
-### Training or Converting Ensembles
+### Training, Converting, or Loading Ensembles
 
-Ensembles for **J-MOReL** must be trained on **raw, unscaled datasets** so that no hidden `0.02` velocity mask enters the dynamics Jacobian through the chain rule.
+Ensembles for **J-MOReL** must be trained on **raw, unscaled datasets** so that no hidden `0.02` velocity mask enters the dynamics Jacobian through the chain rule. `train_morel.py` accepts either `.pkl` ensembles or pickle-free `.safetensors` directories (`ensemble.safetensors` + `metadata.json`, exported via `dynamics-ensembles-rl/models/safetensors_io.py`):
 
 - To train an unscaled Var-$\mathcal{M}$ ensemble from scratch, use [dynamics-ensembles-rl](https://github.com/AndrewKM210/dynamics-ensembles-rl):
   ```bash
