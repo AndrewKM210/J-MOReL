@@ -1,175 +1,155 @@
-# J-MOReL: Improved Reimplementation of MOReL
+# J-MOReL: Disagreement Scaling, State Normalization, and Pessimism Calibration in Offline MBRL
+
+> **Frozen Paper Repository** — This repository is frozen to reproduce the exact experiments and results reported in our paper (*Disagreement Scaling, State Normalization, and Pessimism Calibration in Offline Model-Based Reinforcement Learning*, Mackay, Hollenstein, and Piater) and MSc thesis ([ULB Innsbruck](https://ulb-dok.uibk.ac.at/ulbtirolhs/content/titleinfo/12445583)). Future modernized development (e.g., Gymnasium-native / refactored codebase) will be maintained in a separate repository.
 
 ## Overview
-This repository provides a clean and modular reimplementation of MOReL (Kidambi et al., NeurIPS 2020), a model-based offline reinforcement learning framework that builds pessimistic MDPs to handle uncertainty in the predictions of the models. It also includes several improvements to MOReL and model-based RL that I proposed in my MSc. thesis (link [here](https://ulb-dok.uibk.ac.at/ulbtirolhs/content/titleinfo/12445583)), listed below.
 
-## Key Improvements
-- Neural networks ensemble (the model): 
-  - Deeper networks.
-  - Learning rate schedulers.
-  - Elite ensemble members.
-  - Networks that learn the parameters of a Gaussian distribution.
-- Observation normalization: normalization of input states across all components.
-- Disagreement scaling: Jacobian variance-based scaling to improve disagreement calculation.
+This repository provides a clean, modular reimplementation and extension of **MOReL** (Kidambi et al., NeurIPS 2020) on the D4RL MuJoCo locomotion benchmarks (`HalfCheetah`, `Hopper`, `Walker2d`). In addition to upgrading the dynamics model to the probabilistic elite ensemble setup of PETS/MBPO/MOPO/COMBO (**Var-MOReL**), it decouples policy observation normalization from per-coordinate ensemble disagreement scaling:
 
-## Configuration
+- **Per-dimension state normalization (`--obs_scale znorm`)**: Normalizes all policy input states using dataset mean and mean absolute deviation (MAD), paired with adjusted NPG update settings (`normalized_step_size=0.002`, `25` CG iterations).
+- **Supervised $k$-scaling (`--disc_scale k`, K-MOReL)**: Scales velocity disagreement coordinates by $k = \sigma_{dx}/\sigma_{dv}$.
+- **Automatic Jacobian scaling (`--disc_scale jacobian`, J-MOReL)**: Computes domain-agnostic per-coordinate sensitivity weights $c_m = (\operatorname{mean}\operatorname{diag}(J J^\top) + \epsilon)^{-1/2}$ in raw, unscaled state space without requiring labeled velocity indices.
+- **Performance & reproducibility utilities**: GPU-batched ensemble rollouts (`utils/batched_ensemble.py`), precomputed NPG HVP, atomic checkpointing & resumption (`--resume`), multi-GPU sweep runner (`vast_runner.py`), and live HTTP progress monitor (`monitor_server.py`). See [docs/optimization_report.md](docs/optimization_report.md) for measured speedups and VRAM reductions.
 
-All configuration files are included in the `configs` directory. For training the ensemble, and example config is the following:
+## Verified 12-Task D4RL-v0 Results (10 Seeds, OpenAI Gym `-v2`)
 
-```yaml
-env_name: HalfCheetah-v2 # Gym environment
-activation: swish # Activation function (swish or relu)
-fit_epochs: 600 # Number of training steps
-hidden_size: # Size of each hidden layer
-- 512
-- 512
-- 512
-- 512
-num_models: 7 # Number of networks for the ensemble
-probabilistic: true # Learn the variance
-scheduler: ExponentialLR # Scheduler (none or ExponentialLR)
-scheduler_gamma: 0.995 # Gamma parameter for ExponentialLR
-device: cuda # 'cuda' (for gpu) or 'cpu'
-```
+Every run uses an independently trained `4`-elite (`7` trained) Var-$\mathcal{M}$ ensemble per seed (`123, 246, ..., 1230`) and a single locked pessimism coefficient $\beta$ across all `10` seeds.
 
-An example config for policy search using MOReL shown below. Note that the `pessimism coefficient` should be tuned, tips are shown in the `Example Usage` section. 
-```yaml
-env_name: 'HalfCheetah-v2' # Gym environment
-
-# File with reward and termination functions
-reward_file: 'reward_functions/gym_halfcheetah.py'
-
-pessimism_coef: 0.5 # Controls the disagreement threshold
-penalty: -200.0 # Reward assigned to penalized transitions
-num_iter: 2500 # Number of policy optimization steps
-update_paths: 40 # Number of trajectories used to update policy
-horizon: 1000 # Length of trajectories generated with ensemble
-eval_rollouts: 25 # Number of trajectories used for evaluation
-
-# Control policy outputs
-init_log_std: -1.0
-min_log_std: -1.0
-
-device: 'cuda' # 'cuda' (for gpu) or 'cpu'
-```
+| Dataset | Environment | K-MOReL | J-MOReL ($\beta$) | Var-MOReL | COMBO | MOReL |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| random | HalfCheetah | 43.0 ± 3.0 | 41.5 ± 1.9 (`35`) | **45.3 ± 3.1** | 38.8 ± 3.7 | 25.6 |
+| random | Hopper | 33.0 ± 13.0 | 30.8 ± 15.1 (`75`) | 25.6 ± 17.8 | 17.9 ± 1.4 | **53.6** |
+| random | Walker2d | 31.4 ± 10.9 | 27.4 ± 13.3 (`7.5`) | 8.8 ± 5.4 | 7.0 ± 3.6 | **37.3** |
+| med-replay | HalfCheetah | 57.8 ± 1.9 | **58.1 ± 2.0** (`25`) | 54.0 ± 2.0 | 55.1 ± 1.0 | 40.2 |
+| med-replay | Hopper | 90.7 ± 23.0 | **98.6 ± 7.6** (`10`) | 82.7 ± 16.0 | 89.5 ± 1.8 | 93.6 |
+| med-replay | Walker2d | **77.1 ± 13.2** | 75.0 ± 13.9 (`5`) | 47.0 ± 23.3 | 56.0 ± 8.6 | 49.8 |
+| medium | HalfCheetah | 57.8 ± 1.5 | **57.9 ± 2.1** (`25`) | 55.2 ± 2.4 | 54.2 ± 1.5 | 42.1 |
+| medium | Hopper | 102.1 ± 1.9 | 97.1 ± 9.0 (`10`) | **102.6 ± 3.9** | 97.2 ± 2.2 | 95.4 |
+| medium | Walker2d | **94.3 ± 4.9** | 89.6 ± 12.5 (`10`) | 73.9 ± 14.1 | 81.9 ± 2.8 | 77.8 |
+| med-expert | HalfCheetah | 62.6 ± 5.1 | 65.7 ± 3.3 (`25`) | 61.3 ± 2.3 | **90.0 ± 5.6** | 53.3 |
+| med-expert | Hopper | **116.0 ± 1.0** | 106.6 ± 22.5 (`20`) | 110.6 ± 6.5 | 111.1 ± 2.9 | 108.7 |
+| med-expert | Walker2d | 98.6 ± 24.0 | **105.3 ± 21.6** (`20`) | 70.9 ± 19.9 | 103.3 ± 5.6 | 95.6 |
+| **Average** | **All 12 tasks** | **72.0** | **71.2** | 61.5 | 66.8 | 64.4 |
 
 ## Setup
 
-The python version used is 3.10.18 and the dependencies must be installed with:
+### Track A: Exact Paper Reproduction (Linux, OpenAI Gym `-v2` + `mujoco210`)
+
+To match the paper's exact simulator physics (`HalfCheetah-v2`, `Hopper-v2`, `Walker2d-v2` via `gym==0.23.1` and `mujoco-py==2.1.2.14` in Python 3.10):
 
 ```bash
-pip install -r requirements.txt
+bash scripts/setup_v2.sh
 ```
 
-It is also necessary to download and install the package where I define the ensembles of dynamics models (this allows to view and edit the code):
+### Track B: Quick Modern Setup (Gymnasium `-v4` Fallback)
+
+On systems where legacy `mujoco-py` cannot be compiled (e.g., Apple Silicon or Google Colab), `envs/gym_env.py` automatically falls back to `gymnasium` (`*-v2` -> `*-v4`):
 
 ```bash
+pip install -e ".[modern]"
 git clone https://github.com/AndrewKM210/dynamics-ensembles-rl.git
-cd dynamics-ensembles-rl
-pip install -e .
-cd ..
+pip install --no-deps -e dynamics-ensembles-rl
 ```
 
-## Example Usage
+> **Simulator parity note:** Gymnasium `Hopper-v4` exhibits a small evaluation shift (~2-4 D4RL points) relative to legacy `Hopper-v2` because of simulator contact/MuJoCo version differences. All 120 J-MOReL runs in the paper were executed in real legacy OpenAI Gym `-v2` (Track A).
 
-### Using Trained Ensembles
+## Datasets and Ensembles
 
-The weights of the fully trained ensembles used for the [Results section](#Results) section are included in [this HuggingFace repository](https://huggingface.co/AndrewKM210/dynamics-ensembles-rl). These can be downloaded to the *ensembles_hf* directory with:
-```bash
-git clone https://huggingface.co/AndrewKM210/dynamics-ensembles-rl ensembles_rf
-```
+### Downloading Unscaled D4RL-v0 Datasets
 
-The ensembles must be reconstructed from the weights with:
-```bash
-python dynamics-ensembles-rl/convert_hf_ensemble.py --input ensembles_hf/halfcheetah_medium --output ensembles/halfcheetah_medium.pkl
-```
-
-The datasets the ensembles were trained on must be processed and saved to a file:
-```bash
-python dynamics-ensembles-rl/load_dataset.py --dataset halfcheetah-medium-v0 --output datasets/halfcheetah_medium.pkl
-```
-
-### Training Ensembles
-
-If not using one of the published ensembles, the `learn_model.py` script can be used to download the dataset and train an ensemble of dynamics models. The `dataset_path` must be specified to save the processed dataset for policy search. More instructions on how to train an ensemble can be found in the [README.md of dynamics-ensembles-rl](dynamics-ensembles-rl/README.md).
+Use the standalone downloader (requires only `h5py` and `numpy`, no legacy `d4rl` package):
 
 ```bash
-python dynamics-ensembles-rl/train_ensemble.py --dataset halfcheetah-medium-v0 --dataset_path datasets/halfcheetah_medium.pkl --config dynamics-ensembles-rl/configs/halfcheetah_pnn.yaml --output ensembles/halfcheetah_medium.pkl
+python scripts/download_d4rl.py --dataset halfcheetah-medium-v0 --output_dir datasets
+# Or download all 12 datasets:
+python scripts/download_d4rl.py --all --output_dir datasets
 ```
 
-### Training J-MOReL
+### Training or Converting Ensembles
 
-The `train_morel.py` script trains a policy with the previous dataset and ensemble using the MOReL framework. The pessimism coefficient shoud be tuned depending on the ensemble. 
+Ensembles for **J-MOReL** must be trained on **raw, unscaled datasets** so that no hidden `0.02` velocity mask enters the dynamics Jacobian through the chain rule.
+
+- To train an unscaled Var-$\mathcal{M}$ ensemble from scratch, use [dynamics-ensembles-rl](https://github.com/AndrewKM210/dynamics-ensembles-rl):
+  ```bash
+  python dynamics-ensembles-rl/train_ensemble.py \
+      --dataset halfcheetah-medium-v0 \
+      --dataset_path datasets/d4rl_halfcheetah_medium_v0_unscaled.pickle \
+      --config dynamics-ensembles-rl/configs/halfcheetah_pnn.yaml \
+      --output ensembles/halfcheetah_medium_123.pkl
+  ```
+- To convert legacy velocity-scaled (`0.02`) thesis ensembles into mathematically equivalent unscaled-input ensembles without retraining, use `convert_thesis_ensemble.py`:
+  ```bash
+  python convert_thesis_ensemble.py --input old_scaled_ensemble.pickle --output ensembles/halfcheetah_medium_123.pkl
+  ```
+
+## Running Policy Search
+
+### Single Run
 
 ```bash
-python train_morel.py --config configs/d4rl_halfcheetah.yaml --data_path datasets/halfcheetah_medium.pkl --ensemble_path ensembles/halfcheetah_medium.pkl --output output --pessimism_coef 50
+# J-MOReL (unscaled Jacobian disagreement scaling + MAD state normalization)
+python train_morel.py \
+    --config configs/d4rl_halfcheetah.yaml \
+    --data_path datasets/d4rl_halfcheetah_medium_v0_unscaled.pickle \
+    --ensemble_path ensembles/halfcheetah_medium_123.pkl \
+    --output results/hc_med_jmorel_s123 \
+    --obs_scale znorm \
+    --disc_scale jacobian \
+    --pessimism_coef 25 \
+    --seed 123 \
+    --resume
 ```
 
-Parameters in the config file can be overriden with the `params` argument. The `track_eval` argument will compute the evaluation return in all training steps (otherwise every 50th to optimize execution time).The final policy and logs will be saved in the directory specified by the `output` argument. Additionally, [guildai](https://github.com/guildai/guildai) can be used to manage and track experiments with the `guild.yml` config file. This library can be useful for staging and tracking experiments in clusters (combined with SLURM). To install guildai:
+To run other variants on the same unscaled dataset and ensemble:
+- **K-MOReL**: `--obs_scale znorm --disc_scale k`
+- **Var-MOReL** (fixed `0.02` velocity mask): `--obs_scale morel --disc_scale morel`
+- **Unscaled baseline**: `--obs_scale none --disc_scale none`
+
+> **GAE Truncation Note:** Following original Kidambi et al. (`mjrl`) MOReL, paths truncated by the disagreement detector receive the additive penalty $-\rho$ while keeping `terminated=False` in GAE so the value function bootstraps at $s_T$. Passing `--terminate_on_trunc` switches truncated paths to `terminated=True` for ablations.
+
+### Multi-GPU Batch Sweeps and Live Monitoring
+
+For multi-seed sweeps across one or more GPUs, provide a JSON job manifest to `vast_runner.py` and monitor progress live via `monitor_server.py`:
 
 ```bash
-pip install guildai
-# pip install 'pydantic<2' fixes NameError
+python vast_runner.py --manifest jobs.json --per_gpu 6 --summary_out results/summary.csv
+python monitor_server.py --dirs results --port 8899
 ```
 
-With the current guildai version, a "NameError: Fields must not use names with leading underscores" error is returned when running `guild run`, install 'pydantic<2' to fix this. For running a train_ensemble experiment, check the dynamics-ensembles-rl README ([here](https://github.com/AndrewKM210/dynamics-ensembles-rl/blob/main/README.md)). An example of running a train_morel experiment with custom parameters is:
+## Testing
+
+Core invariants (Jacobian scaling without labels, `BatchedEnsemble` numerical parity, precomputed NPG HVP parity, truncation/GAE termination semantics, checkpoint save/resume parity, and vectorized reward/termination functions) can be verified on CPU without MuJoCo:
 
 ```bash
-guild run train_morel config=configs/d4rl_halfcheetah.yaml data_path=${PWD}/datasets/halfcheetah_medium.pkl ensemble_path=${PWD}/ensembles/halfcheetah_medium.pkl output=output pessimism_coef=50
+pytest tests/test_jmorel.py -v
 ```
-
-Experiments can be tracked in real time with `guild tensorboard`. The final results of several runs can be compared and stored to a .csv file with `guild compare --csv results.csv`.
-
-Tips for tuning the pessimism coefficient:
-- `paths_truncated`:
-    - No paths truncated → decrease pessimism coefficient
-    - Most paths truncated → increase pessimism coefficient
-- `train_score` vs `eval_score`
-    - Use `--track_eval` to track `eval_score` in each training step
-    - Ideally `train_score` should track `eval_score` closely without surpassing it
-    - `train_score` barely increasing → increase pessimism coefficient
-    - `train_score` significantly exceeding `eval_score` → decrease pessimism coefficient
-
-## Results
-
-All results are shown in [my thesis](https://ulb-dok.uibk.ac.at/ulbtirolhs/content/titleinfo/12445583), the [results/plot_results.ipynb](results/plot_results.ipynb) notebook gives an example on how to plot the average return using the generated logs. The following figure shows how the proposed improvements outperform the original MOReL framework. To replicate the MOReL experiments, set the `disc_scale` and `obs_scale` parameters to 'morel', and train the ensemble using one of the MOReL configs.
-
-<picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/avg_return_dark.png">
-    <img src="assets/avg_return_light.png" alt="Average return.">
-</picture>
-
-## Work in Progress
-- Track metrics in train_morel.py with MLflow.
-- Upload only weights to HuggingFace (pickles are marked as unsafe), convert into ensemble here.
 
 ## Citation
 
-If you use this code in your research, please cite the original paper:
-> **Kidambi et al.,**
-> *"MOReL: Model-Based Offline Reinforcement Learning",*
-> *NeurIPS 2020.*
+If you use this codebase, please cite the original MOReL paper:
 
 ```bibtex
 @inproceedings{kidambi2020morel,
-  title={MOReL: Model-Based Offline Reinforcement Learning},
+  title={{MOReL}: Model-Based Offline Reinforcement Learning},
   author={Kidambi, Rahul and Rajeswaran, Aravind and Netrapalli, Praneeth and Joachims, Thorsten},
-  booktitle={NeurIPS},
+  booktitle={Advances in Neural Information Processing Systems (NeurIPS)},
   year={2020}
 }
 ```
-And if you reference these improvements (publishing pending):
+
+And our MSc thesis / paper:
 
 ```bibtex
-@mastersthesis{parrott2025mbrl,
-  title        = {Model-based Reinforcement Learning: Optimizing Action Choice on Learned Dynamics},
-  author       = {Mackay Parrott, Andrew Keon},
-  school       = {University of Innsbruck},
-  year         = {2025},
-  month        = {oct},
-  url          = {https://ulb-dok.uibk.ac.at/ulbtirolhs/content/titleinfo/12445583}
+@mastersthesis{mackay2025mbrl,
+  title  = {Model-based Reinforcement Learning: Optimizing Action Choice on Learned Dynamics},
+  author = {Mackay Parrott, Andrew Keon},
+  school = {University of Innsbruck},
+  year   = {2025},
+  month  = {oct},
+  url    = {https://ulb-dok.uibk.ac.at/ulbtirolhs/content/titleinfo/12445583}
 }
 ```
 
 ## Acknowledgements
-This reimplementation is based on the original MOReL paper and [code](https://github.com/aravindr93/mjrl/tree/v2/projects/morel).
+
+This implementation builds on the original MOReL paper and [`mjrl`](https://github.com/aravindr93/mjrl/tree/v2/projects/morel) codebase.

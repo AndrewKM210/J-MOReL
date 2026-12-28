@@ -6,3 +6,7 @@ output
 plots
 mlruns
 .python-version
+.pytest_cache
+env_v2
+datasets
+ensembles

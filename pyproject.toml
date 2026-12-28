@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "j-morel"
+version = "1.0.0"
+description = "Frozen paper codebase for J-MOReL: Disagreement Scaling, State Normalization, and Pessimism Calibration in Offline MBRL"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "omegaconf>=2.3",
+    "pandas>=2.0",
+    "scipy>=1.10",
+    "tabulate>=0.9",
+    "torch>=2.0",
+    "tqdm>=4.65",
+]
+
+[project.optional-dependencies]
+modern = ["gymnasium[mujoco]>=0.29", "h5py>=3.10"]
+dev = ["pytest>=8.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
